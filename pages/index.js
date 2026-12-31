@@ -463,7 +463,7 @@ export default function Home() {
           )}
 
           {claveOk && <Avisos avisos={avisos} crear={crearAviso} hecho={avisoHecho} styles={styles} />}
-          {claveOk && <Prioridad prioridades={datos.prioridades} marcar={(n, poner) => marcar(n, poner, true)} avisar={crearAviso} styles={styles} />}
+          {claveOk && <Prioridad prioridades={datos.prioridades} marcar={(n, poner) => marcar(n, poner, true)} styles={styles} />}
           {claveOk && <EnEspera etiquetas={datos.sueltas.filter(x => x.espera && !x.impresa_en)} quitar={quitarSuelta} styles={styles} />}
           {claveOk && <Sueltas sueltas={datos.sueltas.filter(x => !x.espera)} productos={productos} codigo={codigo} guardar={guardarSuelta} cambiar={cambiarSuelta} quitar={quitarSuelta} styles={styles} />}
 
