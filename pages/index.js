@@ -1,13 +1,16 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import Head from 'next/head';
-import { analyzePDF, codigoPorDefecto, comboKey, generatePDF, mapTiendaNubeName, nombreCorto, DEFAULT_PRODUCTS } from '../lib/pdfProcessor';
+import { codigoPorDefecto, comboKey, completarContenidos, generatePDF, leerPDF, mapTiendaNubeName, nombreCorto, resumir } from '../lib/pdfProcessor';
 import { aplicarProgramados } from '../lib/programados';
-import { cruzarSueltas, nombreSuelta } from '../lib/sueltas';
+import { cruzarSueltas, guardarEnEspera, nombreSuelta, traerPdfs } from '../lib/sueltas';
+import { idLabel, lleva, repartir } from '../lib/stock';
 import { etik, hayVersionNueva, programados, VERSION } from '../lib/servidor';
+import EnEspera from '../components/EnEspera';
 import Prioridad from '../components/Prioridad';
 import Sueltas, { textoContenido } from '../components/Sueltas';
 
 const SIN_DATOS = { prioridades: [], sueltas: [] };
+const VACIO = new Set();
 const leerCodigos = () => { try { return JSON.parse(localStorage.getItem('tn_aliases')) || {}; } catch { return {}; } };
 const dia = (iso) => new Date(iso + 'T12:00:00').toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' });
 
@@ -32,6 +35,10 @@ export default function Home() {
   const [datosError, setDatosError] = useState('');
   const [productos, setProductos] = useState([]);
   const [cruce, setCruce] = useState(null);      // qué pasó con cada etiqueta suelta al cruzarlas con el PDF
+  const [stock, setStock] = useState({});           // lo que queda de cada producto; si no figura, sin límite
+  const [salieron, setSalieron] = useState(VACIO);  // rótulos cuyo stock ya se descontó
+  const [antes, setAntes] = useState(VACIO);        // los que ya habían salido en otro PDF antes de analizar este
+  const [avisoFinal, setAvisoFinal] = useState('');
   const [comboOrder, setComboOrder] = useState([]);
   const [dragIdx, setDragIdx] = useState(null);
   const [dragOverIdx, setDragOverIdx] = useState(null);
@@ -90,6 +97,17 @@ export default function Home() {
       setDatosError(e.message);
       throw e;
     }
+  };
+
+  const verStock = async (lista) => {
+    const r = await etik('stock', clave.trim(), { claves: lista.map(idLabel).filter(Boolean) });
+    setStock(r.stock);
+    setSalieron(new Set(r.salieron));
+    return r;
+  };
+  const guardandoStock = useRef(null); // generar espera a que termine, para descontar sobre el número nuevo
+  const guardarStock = (producto) => {
+    guardandoStock.current = etik('stock-guardar', clave.trim(), { producto, cantidad: stock[producto] ?? null }).catch(e => setDatosError('no pude guardar el stock: ' + e.message));
   };
 
   // Cambió algo que va adentro del PDF: hay que volver a analizar
@@ -168,7 +186,7 @@ export default function Home() {
   }, []);
 
   // Fase 1: Analizar PDF
-  const analizar = async (soloGuardados = false, incluir = new Set()) => {
+  const analizar = async (soloGuardados = false, incluir = false) => {
     if (!file && !soloGuardados) return;
     setLoading(true);
     if (await hayVersionNueva()) { setVieja(true); setLoading(false); window.scrollTo(0, 0); return; }
@@ -176,8 +194,9 @@ export default function Home() {
     setLabels(null);
     setPdfBlob(null);
     setCruce(null);
+    setAvisoFinal('');
     try {
-      let buf = soloGuardados ? null : await file.arrayBuffer(), fijas = {};
+      let buf = soloGuardados ? null : await file.arrayBuffer(), guardadas = [];
       if (clave) {
         try {
           const r = await aplicarProgramados(buf, clave.trim());
@@ -190,22 +209,22 @@ export default function Home() {
           setProg(null);
           setProgError(e.message);
         }
-        try {
-          const { sueltas } = await traerDatos(clave.trim(), { con_pdf: true });
-          const r = await cruzarSueltas(buf, sueltas, incluir);
-          ({ buffer: buf, fijas } = r);
-          setCruce({ ...r, buffer: null, incluir });
-        } catch (e) {
-          console.error(e); // queda avisado en pantalla (datosError)
-          setDatosError(e.message);
-        }
+        guardadas = await traerDatos().then(r => r.sueltas, () => []); // si falla, queda avisado en pantalla (datosError)
       }
+      const { formato, paginas } = buf ? await leerPDF(buf) : { formato: 'Solo guardadas', paginas: [] };
+      const r = cruzarSueltas(paginas, guardadas, incluir);
+      setCruce(r);
       setArrayBuffer(buf);
-      if (!buf) return;
+      if (!r.labels.length) return;
       // Con la clave del equipo, los productos los busca el servidor. Si no, con las credenciales de este navegador.
       const credentials = { clave: claveOk ? clave.trim() : '', storeId: storeId.trim(), token: apiToken.trim() };
-      const { labels: parsedLabels, resumen } = await analyzePDF(buf, DEFAULT_PRODUCTS, credentials, fijas);
-      setLabels(parsedLabels);
+      const completas = await completarContenidos(r.labels, credentials);
+      setStock({});
+      setSalieron(VACIO);
+      setAntes(VACIO);
+      if (claveOk) await verStock(completas).then(x => setAntes(new Set(x.salieron)), e => setDatosError(e.message));
+      const resumen = resumir(completas, formato);
+      setLabels(completas);
       setResultado(resumen);
       // Inicializar orden de combos con el orden por defecto (por cantidad desc)
       setComboOrder(resumen.combinaciones.map(c => c.desc));
@@ -219,19 +238,47 @@ export default function Home() {
 
   // Fase 2: Generar PDF final
   const generar = async () => {
-    if (!labels || !arrayBuffer) return;
+    if (!labels) return;
     setGenerating(true);
     setPdfBlob(null);
+    setAvisoFinal('');
     try {
-      const pdfBytes = await generatePDF(arrayBuffer, labels.map(l => ({ ...l, prioridad: esPrioridad(l) })), comboOrder, aliases, stripSize, stripMode === 'pie' ? null : stripPct);
-      const blob = new Blob([pdfBytes], { type: 'application/pdf' });
-      setPdfBlob(blob);
-      if (prog?.ids?.length) await programados('listo', clave.trim(), { ids: prog.ids }).catch(e => setProgError('no pude marcar como impresos los de hoy: ' + e.message));
-      const deSueltas = (enPdf) => [...new Set(labels.filter(l => l.suelta && l.enPdf === enPdf).map(l => l.suelta))];
-      const agregadas = deSueltas(false);
-      const listas = { sueltas: agregadas, en_pdf: deSueltas(true).filter(id => !agregadas.includes(id)), ordenes: labels.map(l => Number(l.orden)).filter(n => conPrioridad.has(n)) };
-      if (listas.sueltas.length || listas.en_pdf.length || listas.ordenes.length) {
-        await etik('listo', clave.trim(), listas).then(() => traerDatos()).catch(e => setDatosError('no pude marcar como impresas: ' + e.message));
+      const c = clave.trim();
+      await guardandoStock.current;
+      // Lo que no tiene stock se guarda antes de armar el PDF: si algo falla no se genera nada, así no se pierde ninguna
+      let ids = {};
+      try {
+        ids = await guardarEnEspera(arrayBuffer, espera.filter(l => l.page && !l.suelta), c);
+      } catch (e) {
+        ids = e.ids || {};
+        throw new Error(`no pude guardar todas las que quedan en espera (${e.message}). No se generó nada: probá de nuevo.`);
+      } finally {
+        if (Object.keys(ids).length) setLabels(labels.map(l => (l.page in ids && !l.suelta ? { ...l, suelta: ids[l.page], enPdf: true, referencia: nombreLabel(l) } : l)));
+      }
+
+      const aparte = [...new Set(salen.filter(l => !l.page).map(l => l.suelta))];
+      const pdfs = aparte.length ? await traerPdfs(aparte, c) : {};
+      const listas = salen.filter(l => l.page || pdfs[l.suelta]), sinPdf = salen.filter(l => !l.page && !pdfs[l.suelta]);
+      if (listas.length) {
+        const pdfBytes = await generatePDF(arrayBuffer, listas, comboOrder, aliases, stripSize, stripMode === 'pie' ? null : stripPct, pdfs);
+        setPdfBlob(new Blob([pdfBytes], { type: 'application/pdf' }));
+      }
+      setAvisoFinal([
+        espera.length > 0 && `${espera.length === 1 ? 'Quedó 1 etiqueta' : `Quedaron ${espera.length} etiquetas`} en espera por falta de stock. Salen solas cuando cargues stock.`,
+        sinPdf.length > 0 && `No encontré el PDF de: ${sinPdf.map(nombreLabel).join(', ')}. Borralas y volvé a cargarlas.`,
+      ].filter(Boolean).join(' '));
+
+      if (prog?.ids?.length) await programados('listo', c, { ids: prog.ids }).catch(e => setProgError('no pude marcar como impresos los de hoy: ' + e.message));
+      if (claveOk) {
+        // Si a una suelta de varias páginas le quedó alguna en espera, sigue pendiente
+        const deSueltas = (enPdf) => [...new Set(listas.filter(l => l.suelta && !!l.page === enPdf && !espera.some(x => x.suelta === l.suelta)).map(l => l.suelta))];
+        const agregadas = deSueltas(false);
+        await etik('listo', c, {
+          sueltas: agregadas,
+          en_pdf: deSueltas(true).filter(id => !agregadas.includes(id)),
+          ordenes: listas.map(l => Number(l.orden)).filter(n => conPrioridad.has(n)),
+          salidas: listas.filter(l => l.combo && idLabel(l)).map(l => ({ clave: idLabel(l), contenido: lleva(l.combo) })),
+        }).then(() => Promise.all([traerDatos(), verStock(labels)])).catch(e => setDatosError('no pude marcar como impresas ni descontar el stock: ' + e.message));
       }
     } catch (e) {
       alert('Error generando el PDF: ' + e.message);
@@ -253,7 +300,8 @@ export default function Home() {
 
   const moveCombo = (index, direction) => {
     const newOrder = [...comboOrder];
-    const target = index + direction;
+    let target = index + direction;
+    while (newOrder[target] && !cuantas(newOrder[target])) target += direction; // las que no salen no se ven
     if (target < 0 || target >= newOrder.length) return;
     [newOrder[index], newOrder[target]] = [newOrder[target], newOrder[index]];
     setComboOrder(newOrder);
@@ -300,13 +348,19 @@ export default function Home() {
   const conPrioridad = new Set(datos.prioridades.map(p => Number(p.order_number)));
   const sueltasConPrioridad = new Set(datos.sueltas.filter(s => s.prioridad).map(s => s.id));
   const esPrioridad = (l) => sueltasConPrioridad.has(l.suelta) || (!!l.orden && conPrioridad.has(Number(l.orden)));
-  const primeras = (labels || []).filter(esPrioridad);
   const nombreLabel = (l) => (l.suelta ? (l.referencia || 'Etiqueta suelta') : l.orden ? `#${l.orden}` : nombreSuelta({ claves: [l.claves] }).replace('Etiqueta suelta', 'Sin número'));
+  const { salen, espera, productos: uso } = repartir((labels || []).map(l => ({ ...l, prioridad: esPrioridad(l) })), stock, salieron);
+  const primeras = salen.filter(l => l.prioridad);
+  const cuantas = (desc) => salen.filter(l => !l.prioridad && comboKey(l.combo) === desc).length;
+  const sinIdentificar = salen.filter(l => !l.combo);
+  const yaImpresas = (labels || []).filter(l => !l.suelta && antes.has(idLabel(l)));
+  const cancelados = [...new Set((labels || []).filter(l => l.cancelado).map(nombreLabel))];
   // Una suelta agregada de un pedido que ya tiene otra etiqueta en el PDF, con otro código: son dos envíos
   const repetidas = (labels || []).filter(l => l.suelta && !l.enPdf && l.orden && labels.some(o => !o.suelta && o.orden === l.orden));
 
   // Productos únicos encontrados en el análisis
   const productosEncontrados = resultado ? Object.keys(resultado.por_producto) : [];
+  const cortos = [...new Set(productosEncontrados.map(nombreCorto))];
 
   return (
     <>
@@ -381,12 +435,13 @@ export default function Home() {
 
           {datosError && (
             <div style={styles.warn} role="alert">
-              No pude consultar las etiquetas sueltas y las prioridades ({datosError}). <b>Revisalas antes de imprimir:</b> puede faltar alguna en el PDF.
+              No pude consultar las etiquetas guardadas, las prioridades o el stock ({datosError}). <b>Revisalo antes de imprimir:</b> puede faltar alguna en el PDF o salir sin stock.
             </div>
           )}
 
           {claveOk && <Prioridad prioridades={datos.prioridades} marcar={marcar} styles={styles} />}
-          {claveOk && <Sueltas sueltas={datos.sueltas} productos={productos} codigo={codigo} guardar={guardarSuelta} cambiar={cambiarSuelta} quitar={quitarSuelta} styles={styles} />}
+          {claveOk && <EnEspera etiquetas={datos.sueltas.filter(x => x.espera && !x.impresa_en)} quitar={quitarSuelta} styles={styles} />}
+          {claveOk && <Sueltas sueltas={datos.sueltas.filter(x => !x.espera)} productos={productos} codigo={codigo} guardar={guardarSuelta} cambiar={cambiarSuelta} quitar={quitarSuelta} styles={styles} />}
 
           {/* Entregas programadas */}
           {(claveOk || progError) && <div style={styles.card}>
@@ -483,15 +538,15 @@ export default function Home() {
             )}
           </div>
 
-          {cruce?.yaSalieron.map(x => (
-            <div key={x.id} style={{ ...styles.warn, display: 'flex', flexWrap: 'wrap', gap: 10, justifyContent: 'space-between', alignItems: 'center' }} role="alert">
-              <span style={{ flex: '1 1 240px' }}><b>{nombreSuelta(x)}</b> ({textoContenido(x.contenido)}) ya había salido en un PDF anterior. La saqué de este para que no vaya dos veces.</span>
-              <button style={styles.btnTexto} disabled={loading} onClick={() => analizar(!file, new Set([...cruce.incluir, x.id]))}>Incluirla igual</button>
+          {cruce?.yaSalieron.length > 0 && (
+            <div style={{ ...styles.warn, display: 'flex', flexWrap: 'wrap', gap: 10, justifyContent: 'space-between', alignItems: 'center' }} role="alert">
+              <span style={{ flex: '1 1 240px' }}>
+                {cruce.yaSalieron.length === 1 ? 'Esta ya había salido en un PDF anterior. La saqué de este para que no vaya dos veces: ' : `Estas ${cruce.yaSalieron.length} ya habían salido en un PDF anterior. Las saqué de este para que no vayan dos veces: `}
+                {cruce.yaSalieron.slice(0, 10).map((x, i) => <span key={x.id}>{i > 0 && ', '}<b>{nombreSuelta(x)}</b> ({textoContenido(x.contenido)})</span>)}{cruce.yaSalieron.length > 10 && ' y otras'}.
+              </span>
+              <button style={styles.btnTexto} disabled={loading} onClick={() => analizar(!file, true)}>{cruce.yaSalieron.length === 1 ? 'Incluirla igual' : 'Incluirlas igual'}</button>
             </div>
-          ))}
-          {cruce?.faltan.map(x => (
-            <div key={x.id} style={styles.warn} role="alert"><b>{nombreSuelta(x)}</b> ({textoContenido(x.contenido)}): no encontré el PDF de esa etiqueta suelta. Borrala y volvé a cargarla.</div>
-          ))}
+          )}
 
           {/* Paso 2: Resumen + Configuración */}
           {resultado && (
@@ -499,12 +554,23 @@ export default function Home() {
               <h2 style={styles.cardTitle}>2. Revisá el contenido</h2>
 
               <div style={styles.formatBadge}>
-                {resultado.formato} · {resultado.total_paquetes} paquetes · {resultado.total_productos} productos
+                {resultado.formato} · {salen.length === 1 ? 'sale 1 etiqueta' : `salen ${salen.length} etiquetas`}{espera.length > 0 && ` · ${espera.length} en espera por stock`}
               </div>
 
-              {resultado.no_resueltos > 0 && (
+              {yaImpresas.length > 0 && (
+                <div style={{ ...styles.warn, display: 'flex', flexWrap: 'wrap', gap: 10, justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ flex: '1 1 240px' }}><b>{yaImpresas.length === 1 ? 'Una de estas ya salió' : `${yaImpresas.length} de estas ya salieron`} en un PDF anterior.</b> Van a salir otra vez, sin descontar stock de nuevo.</span>
+                  <button style={styles.btnTexto} onClick={() => { setLabels(labels.filter(l => l.suelta || !antes.has(idLabel(l)))); setPdfBlob(null); }}>Sacarlas de este PDF</button>
+                </div>
+              )}
+
+              {cancelados.length > 0 && (
+                <div style={styles.warn} role="alert"><b>Cancelados en Tiendanube:</b> {cancelados.join(', ')}. No los despaches sin revisar.</div>
+              )}
+
+              {sinIdentificar.length > 0 && (
                 <div style={styles.warn}>
-                  {resultado.no_resueltos} etiqueta(s) no se pudieron identificar (orden no encontrada o credenciales no configuradas).
+                  {sinIdentificar.length} etiqueta(s) no se pudieron identificar (orden no encontrada o credenciales no configuradas). Salen igual, porque no sé qué producto llevan.
                 </div>
               )}
 
@@ -525,11 +591,11 @@ export default function Home() {
               {claveOk && (
                 <details style={{ marginBottom: 20 }}>
                   <summary style={{ cursor: 'pointer', fontSize: 13 }}>Ver los pedidos y marcar PRIORIDAD</summary>
-                  {[...labels].sort((a, b) => esPrioridad(b) - esPrioridad(a)).map(l => {
-                    const si = esPrioridad(l);
+                  {[...salen, ...espera].sort((a, b) => b.prioridad - a.prioridad).map(l => {
+                    const si = l.prioridad;
                     return (
-                      <div key={l.page} style={{ ...styles.listItem, gap: 10 }}>
-                        <span>{si && <span style={styles.prioridad}>PRIORIDAD</span>} <b>{nombreLabel(l)}</b> <span style={{ color: '#777' }}>{l.combo ? textoContenido(l.combo) : 'no identificado'}</span></span>
+                      <div key={l.page || `${l.suelta}-${l.n}`} style={{ ...styles.listItem, gap: 10 }}>
+                        <span>{si && <span style={styles.prioridad}>PRIORIDAD</span>} <b>{nombreLabel(l)}</b> <span style={{ color: '#777' }}>{l.combo ? textoContenido(l.combo) : 'no identificado'}</span>{l.faltan && <span style={{ color: '#a35a00' }}> · en espera, falta {l.faltan.join(' y ')}</span>}</span>
                         {(l.orden || l.suelta) && (
                           <button style={{ ...styles.btnTexto, flexShrink: 0 }} aria-label={`${si ? 'Sacar' : 'Dar'} prioridad: ${nombreLabel(l)}`}
                             onClick={() => (l.suelta && (!l.orden || !conPrioridad.has(Number(l.orden))) ? cambiarSuelta(l.suelta, { prioridad: !si }) : marcar(l.orden, !si)).catch(e => alert(e.message))}>
@@ -544,13 +610,28 @@ export default function Home() {
 
               <div style={styles.twoCol}>
                 <div>
-                  <p style={styles.sectionTitle}>Unidades por producto</p>
-                  {Object.entries(resultado.por_producto).map(([prod, qty]) => (
-                    <div key={prod} style={styles.listItem}>
-                      <span style={{ ...styles.tag, ...tagClass(prod) }}>{prod}</span>
-                      <span style={styles.badge}>{qty} uds.</span>
-                    </div>
-                  ))}
+                  <p style={styles.sectionTitle}>{claveOk ? 'Stock' : 'Unidades por producto'}</p>
+                  {claveOk && <p style={{ fontSize: 11, color: '#999', marginBottom: 8 }}>Poné cuánto hay de cada uno. Vacío: sin límite. Al generar se descuenta solo.</p>}
+                  {cortos.map(prod => {
+                    const { pide = 0, sale = 0 } = uso[prod] || {}, corto = prod in stock && stock[prod] < pide;
+                    return (
+                      <div key={prod} style={{ ...styles.listItem, gap: 8 }}>
+                        <span style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+                          <span style={{ ...styles.tag, ...tagClass(prod) }}>{prod}</span>
+                          <span style={{ fontSize: 12, color: corto ? '#a35a00' : '#777' }}>piden {pide}{sale < pide ? `, salen ${sale}` : ''}</span>
+                        </span>
+                        {claveOk && (
+                          <input style={{ ...styles.aliasInput, ...(corto ? { borderColor: '#f0c060', background: '#fff8e6' } : {}) }} type="text" inputMode="numeric" placeholder="sin límite" aria-label={`Stock de ${prod}`} value={stock[prod] ?? ''}
+                            onChange={e => {
+                              const n = e.target.value.replace(/\D/g, '').slice(0, 6), { [prod]: _, ...resto } = stock;
+                              setStock(n === '' ? resto : { ...resto, [prod]: Number(n) });
+                              setPdfBlob(null);
+                            }}
+                            onBlur={() => guardarStock(prod)} />
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
                 <div>
                   <p style={styles.sectionTitle}>Código en la etiqueta</p>
@@ -571,14 +652,23 @@ export default function Home() {
                   ))}
                 </div>
               </div>
+
+              {espera.length > 0 && (
+                <details style={{ marginTop: 18 }}>
+                  <summary style={{ cursor: 'pointer', fontSize: 13, color: '#a35a00' }}><b>Quedan en espera: {espera.length}</b></summary>
+                  {espera.map(l => (
+                    <div key={l.page || `${l.suelta}-${l.n}`} style={{ ...styles.listItem, gap: 10 }}><span><b>{nombreLabel(l)}</b> <span style={{ color: '#777' }}>{textoContenido(l.combo)}</span></span><span style={{ color: '#a35a00' }}>falta {l.faltan.join(' y ')}</span></div>
+                  ))}
+                </details>
+              )}
             </div>
           )}
 
           {/* Paso 3: Ordenar combinaciones */}
-          {resultado && (comboOrder.length > 0 || primeras.length > 0) && (
+          {resultado && salen.length > 0 && (
             <div style={styles.card}>
               <h2 style={styles.cardTitle}>3. Ordená las agrupaciones</h2>
-              <p style={styles.helpText}>Arrastrá las filas o usá las flechas para reordenar. Así se agrupan en el PDF final.</p>
+              <p style={styles.helpText}>Arrastrá las filas o usá las flechas para reordenar. Así se agrupan en el PDF final. En cada grupo salen primero los pedidos más viejos.</p>
 
               <div style={styles.sortList}>
                 {primeras.length > 0 && (
@@ -589,7 +679,8 @@ export default function Home() {
                   </div>
                 )}
                 {comboOrder.map((desc, i) => {
-                  const count = labels.filter(l => !esPrioridad(l) && comboKey(l.combo) === desc).length;
+                  const count = cuantas(desc);
+                  if (!count) return null;
                   const parts = parseComboDesc(desc);
                   const isDragging = dragIdx === i;
                   const isOver = dragOverIdx === i && dragIdx !== i;
@@ -619,14 +710,14 @@ export default function Home() {
                     </div>
                   );
                 })}
-                {resultado.no_resueltos > 0 && (
+                {sinIdentificar.some(l => !l.prioridad) && (
                   <div style={styles.sortRow}>
                     <span style={{ width: 20 }} />
                     <span style={styles.sortNum}>-</span>
                     <div style={{ ...styles.comboTags, flex: 1 }}>
                       <span style={{ fontSize: 13, color: '#999', fontStyle: 'italic' }}>No identificados</span>
                     </div>
-                    <span style={styles.badge}>x{labels.filter(l => !esPrioridad(l) && !l.combo).length}</span>
+                    <span style={styles.badge}>x{sinIdentificar.filter(l => !l.prioridad).length}</span>
                   </div>
                 )}
               </div>
@@ -759,7 +850,7 @@ export default function Home() {
                 onClick={generar}
                 disabled={generating}
               >
-                {generating ? 'Generando...' : 'Generar PDF'}
+                {generating ? 'Generando...' : salen.length ? 'Generar PDF' : 'Guardar todas en espera'}
               </button>
 
               {generating && (
@@ -767,6 +858,8 @@ export default function Home() {
                   <div style={styles.loadingInner} />
                 </div>
               )}
+
+              {avisoFinal && <div style={{ ...styles.warn, margin: '12px 0 0' }} role="status">{avisoFinal}</div>}
 
               {pdfBlob && (
                 <button style={styles.btnDownload} onClick={descargar}>
@@ -810,7 +903,7 @@ const styles = {
   loadingBar: { height: 3, background: '#f0f0f0', borderRadius: 2, marginTop: 16, overflow: 'hidden' },
   loadingInner: { height: '100%', background: '#1a1a1a', borderRadius: 2, animation: 'loading 1.5s ease-in-out infinite', width: '40%' },
   formatBadge: { background: '#f5f5f5', borderRadius: 8, padding: '8px 14px', fontSize: 13, color: '#555', marginBottom: 20, display: 'inline-block' },
-  twoCol: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24 },
+  twoCol: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 24 },
   sectionTitle: { fontSize: 11, fontWeight: 600, color: '#999', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 10 },
   listItem: { fontSize: 13, display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 0', borderBottom: '1px solid #f5f5f5' },
   badge: { background: '#f0f0f0', borderRadius: 20, padding: '2px 10px', fontSize: 12, fontWeight: 500, color: '#555', whiteSpace: 'nowrap' },

@@ -10,6 +10,8 @@ El servidor está en el repo G-lica-app-cupones (`supabase/functions/etik` y `pr
 
 - **Pedidos con PRIORIDAD**: se marcan por número o desde la lista de pedidos. Salen siempre primeros, con PRIORIDAD escrito en la tira.
 - **Etiquetas sueltas** (`lib/sueltas.js`): un rótulo cargado a mano con el producto elegido. Se reconoce en el PDF del día por su código (número de envío manual de Envío Nube, seguimiento o código de Cabify): si ya viene, esa página queda con su producto y prioridad; si no, se agrega. Si ya había salido suelta y aparece en otro PDF, se saca y se avisa. Desde "Ya salieron" se puede volver a sacar durante 3 días.
+- **Stock** (`lib/stock.js`): se carga cuánto hay de cada producto y sale solo lo que se puede completar: primero PRIORIDAD, después los pedidos más viejos. El resto se guarda en espera y vuelve solo en los próximos PDF cuando hay stock. Un producto sin número no tiene límite. El stock se descuenta al generar, una sola vez por rótulo (tabla `etik_salidas`).
+- **Orden del PDF**: PRIORIDAD, después las agrupaciones en el orden elegido y, dentro de cada una, del pedido más viejo al más nuevo.
 - **Códigos**: en la tira va el código de cada producto (RL, RM, G...). Los de fábrica están en `codigoPorDefecto` (`lib/pdfProcessor.js`); se cambian en "Código en la etiqueta" y quedan guardados para todo el equipo.
 - **Etiquetas para otros días** (`lib/programados.js`): los rótulos programados en Llegadas para otro día se sacan del PDF y se guardan; el día que corresponde se suman solos, una sola vez.
 
