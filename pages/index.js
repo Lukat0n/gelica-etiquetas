@@ -3,7 +3,7 @@ import Head from 'next/head';
 import { analyzePDF, codigoPorDefecto, comboKey, generatePDF, mapTiendaNubeName, nombreCorto, DEFAULT_PRODUCTS } from '../lib/pdfProcessor';
 import { aplicarProgramados } from '../lib/programados';
 import { cruzarSueltas, nombreSuelta } from '../lib/sueltas';
-import { etik, programados } from '../lib/servidor';
+import { etik, hayVersionNueva, programados, VERSION } from '../lib/servidor';
 import Prioridad from '../components/Prioridad';
 import Sueltas, { textoContenido } from '../components/Sueltas';
 
@@ -38,6 +38,8 @@ export default function Home() {
   const [stripSize, setStripSize] = useState('normal');
   const [stripMode, setStripMode] = useState('pie');
   const [stripPct, setStripPct] = useState(0.95);
+  const [vieja, setVieja] = useState(false);     // se publicó otra versión con esta pestaña abierta
+  const enUso = useRef(false);
   const previewRef = useRef();
   const inputRef = useRef();
 
@@ -52,6 +54,18 @@ export default function Home() {
     if (c) entrar(c);
     setAliases(leerCodigos());
   }, []);
+
+  // Al volver a la pestaña: si hay versión nueva y no hay nada a medio hacer, se actualiza sola
+  useEffect(() => {
+    const revisar = async () => {
+      if (document.visibilityState !== 'visible' || !(await hayVersionNueva())) return;
+      if (enUso.current) setVieja(true); else window.location.reload();
+    };
+    document.addEventListener('visibilitychange', revisar);
+    window.addEventListener('focus', revisar);
+    return () => { document.removeEventListener('visibilitychange', revisar); window.removeEventListener('focus', revisar); };
+  }, []);
+  useEffect(() => { enUso.current = !!(file || resultado || clave && !claveOk); });
 
   const entrar = async (c) => {
     if (!(await verProgramados(c))) return;
@@ -68,7 +82,7 @@ export default function Home() {
 
   const traerDatos = async (c = clave.trim(), opciones) => {
     try {
-      const r = await etik('datos', c, opciones);
+      const r = await etik('datos', c, { ...opciones, version: VERSION });
       setDatos(r);
       setDatosError('');
       return r;
@@ -157,6 +171,7 @@ export default function Home() {
   const analizar = async (soloGuardados = false, incluir = new Set()) => {
     if (!file && !soloGuardados) return;
     setLoading(true);
+    if (await hayVersionNueva()) { setVieja(true); setLoading(false); window.scrollTo(0, 0); return; }
     setResultado(null);
     setLabels(null);
     setPdfBlob(null);
@@ -307,6 +322,13 @@ export default function Home() {
         </div>
 
         <div style={styles.container}>
+          {vieja && (
+            <div style={{ ...styles.warn, display: 'flex', flexWrap: 'wrap', gap: 10, justifyContent: 'space-between', alignItems: 'center' }} role="alert">
+              <span style={{ flex: '1 1 240px' }}><b>Hay una versión nueva de ETIK.</b> Actualizá antes de generar y volvé a subir el PDF.</span>
+              <button style={styles.btnSave} onClick={() => window.location.reload()}>Actualizar</button>
+            </div>
+          )}
+
           {/* Clave del equipo */}
           {!claveOk && (
             <div style={styles.card}>
