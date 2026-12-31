@@ -5,6 +5,7 @@ import { aplicarProgramados } from '../lib/programados';
 import { cruzarSueltas, guardarEnEspera, nombreSuelta, traerPdfs } from '../lib/sueltas';
 import { idLabel, lleva, repartir } from '../lib/stock';
 import { etik, hayVersionNueva, programados, VERSION } from '../lib/servidor';
+import Avisos, { GloboAvisos } from '../components/Avisos';
 import EnEspera from '../components/EnEspera';
 import Prioridad from '../components/Prioridad';
 import Sueltas, { textoContenido } from '../components/Sueltas';
@@ -33,6 +34,7 @@ export default function Home() {
   const [progError, setProgError] = useState('');
   const [datos, setDatos] = useState(SIN_DATOS); // etiquetas sueltas y prioridades, compartidas con el equipo
   const [datosError, setDatosError] = useState('');
+  const [avisos, setAvisos] = useState([]);
   const [productos, setProductos] = useState([]);
   const [cruce, setCruce] = useState(null);      // qué pasó con cada etiqueta suelta al cruzarlas con el PDF
   const [stock, setStock] = useState({});           // lo que queda de cada producto; si no figura, sin límite
@@ -74,8 +76,24 @@ export default function Home() {
   }, []);
   useEffect(() => { enUso.current = !!(file || resultado || clave && !claveOk); });
 
+  // Los avisos se revisan cada minuto, para que aparezcan aunque ETIK ya esté abierto
+  const traerAvisos = (c = clave.trim()) => etik('avisos', c).then(r => setAvisos(r.avisos)).catch(e => console.error(e)); // sin conexión quedan los que había
+  useEffect(() => {
+    if (!claveOk) return;
+    const revisar = () => traerAvisos(), cada = setInterval(revisar, 60000);
+    window.addEventListener('focus', revisar);
+    return () => { clearInterval(cada); window.removeEventListener('focus', revisar); };
+  }, [claveOk, clave]);
+  const crearAviso = async (a) => {
+    const r = await etik('aviso', clave.trim(), a);
+    await Promise.all([traerAvisos(), traerDatos().catch(() => {})]);
+    return r;
+  };
+  const avisoHecho = async (id, deshacer) => { await etik('aviso-hecho', clave.trim(), { id, deshacer }); await traerAvisos(); };
+
   const entrar = async (c) => {
     if (!(await verProgramados(c))) return;
+    traerAvisos(c);
     traerDatos(c).then(r => {
       // Los códigos son del equipo. Los que esta compu ya tenía y el equipo no, se comparten.
       const locales = leerCodigos(), nuevos = Object.fromEntries(Object.entries(locales).filter(([p]) => !(p in r.codigos)));
@@ -113,8 +131,10 @@ export default function Home() {
   // Cambió algo que va adentro del PDF: hay que volver a analizar
   const descartarAnalisis = () => { setResultado(null); setLabels(null); setPdfBlob(null); setCruce(null); };
 
-  const marcar = async (numero, poner) => {
-    const r = await etik('prioridad', clave.trim(), { numero, quitar: !poner });
+  // avisar: si la etiqueta ya se imprimió, además queda en Avisos
+  const marcar = async (numero, poner, avisar = false) => {
+    const r = await etik('prioridad', clave.trim(), { numero, quitar: !poner, avisar });
+    if (r.avisado) traerAvisos();
     setPdfBlob(null);
     await traerDatos().catch(() => {});
     return r;
@@ -277,7 +297,7 @@ export default function Home() {
           sueltas: agregadas,
           en_pdf: deSueltas(true).filter(id => !agregadas.includes(id)),
           ordenes: listas.map(l => Number(l.orden)).filter(n => conPrioridad.has(n)),
-          salidas: listas.filter(l => l.combo && idLabel(l)).map(l => ({ clave: idLabel(l), contenido: lleva(l.combo) })),
+          salidas: listas.filter(l => l.combo && idLabel(l)).map(l => ({ clave: idLabel(l), contenido: lleva(l.combo), orden: l.orden })),
         }).then(() => Promise.all([traerDatos(), verStock(labels)])).catch(e => setDatosError('no pude marcar como impresas ni descontar el stock: ' + e.message));
       }
     } catch (e) {
@@ -358,6 +378,8 @@ export default function Home() {
   // Una suelta agregada de un pedido que ya tiene otra etiqueta en el PDF, con otro código: son dos envíos
   const repetidas = (labels || []).filter(l => l.suelta && !l.enPdf && l.orden && labels.some(o => !o.suelta && o.orden === l.orden));
 
+  const sinHacer = avisos.filter(a => !a.hecho_en).length;
+
   // Productos únicos encontrados en el análisis
   const productosEncontrados = resultado ? Object.keys(resultado.por_producto) : [];
   const cortos = [...new Set(productosEncontrados.map(nombreCorto))];
@@ -365,7 +387,7 @@ export default function Home() {
   return (
     <>
       <Head>
-        <title>Gélica — Etiquetas</title>
+        <title>{`${sinHacer ? `(${sinHacer}) ` : ''}Gélica — Etiquetas`}</title>
         <meta name="viewport" content="width=device-width, initial-scale=1" />
       </Head>
 
@@ -373,6 +395,7 @@ export default function Home() {
         <div style={styles.header}>
           <span style={styles.logo}>gélica</span>
           <span style={styles.subtitle}>procesador de etiquetas</span>
+          {claveOk && <GloboAvisos cantidad={sinHacer} />}
         </div>
 
         <div style={styles.container}>
@@ -439,7 +462,8 @@ export default function Home() {
             </div>
           )}
 
-          {claveOk && <Prioridad prioridades={datos.prioridades} marcar={marcar} styles={styles} />}
+          {claveOk && <Avisos avisos={avisos} crear={crearAviso} hecho={avisoHecho} styles={styles} />}
+          {claveOk && <Prioridad prioridades={datos.prioridades} marcar={(n, poner) => marcar(n, poner, true)} avisar={crearAviso} styles={styles} />}
           {claveOk && <EnEspera etiquetas={datos.sueltas.filter(x => x.espera && !x.impresa_en)} quitar={quitarSuelta} styles={styles} />}
           {claveOk && <Sueltas sueltas={datos.sueltas.filter(x => !x.espera)} productos={productos} codigo={codigo} guardar={guardarSuelta} cambiar={cambiarSuelta} quitar={quitarSuelta} styles={styles} />}
 
@@ -876,7 +900,7 @@ export default function Home() {
 
 const styles = {
   page: { minHeight: '100vh', background: '#f5f4f0', fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' },
-  header: { background: '#fff', borderBottom: '1px solid #e5e5e5', padding: '18px 32px', display: 'flex', alignItems: 'center', gap: 12 },
+  header: { position: 'sticky', top: 0, zIndex: 10, background: '#fff', borderBottom: '1px solid #e5e5e5', padding: '10px 32px', minHeight: 62, display: 'flex', alignItems: 'center', gap: 12 },
   logo: { fontSize: 20, fontWeight: 700, letterSpacing: '-0.5px', color: '#1a1a1a' },
   subtitle: { fontSize: 13, color: '#999' },
   container: { maxWidth: 820, margin: '40px auto', padding: '0 20px' },
