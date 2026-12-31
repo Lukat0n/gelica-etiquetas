@@ -1,6 +1,9 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import Head from 'next/head';
 import { analyzePDF, generatePDF, DEFAULT_PRODUCTS } from '../lib/pdfProcessor';
+import { api, aplicarProgramados } from '../lib/programados';
+
+const dia = (iso) => new Date(iso + 'T12:00:00').toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' });
 
 export default function Home() {
   const [file, setFile] = useState(null);
@@ -15,6 +18,10 @@ export default function Home() {
   const [apiToken, setApiToken] = useState('');
   const [credsSaved, setCredsSaved] = useState(false);
   const [aliases, setAliases] = useState({});
+  const [clave, setClave] = useState('');
+  const [claveOk, setClaveOk] = useState(false);
+  const [prog, setProg] = useState(null);       // resultado de cruzar los rótulos con las entregas programadas
+  const [progError, setProgError] = useState('');
   const [comboOrder, setComboOrder] = useState([]);
   const [dragIdx, setDragIdx] = useState(null);
   const [dragOverIdx, setDragOverIdx] = useState(null);
@@ -30,11 +37,33 @@ export default function Home() {
     setStoreId(id);
     setApiToken(token);
     if (id && token) setCredsSaved(true);
+    const c = localStorage.getItem('gelica_clave_equipo') || '';
+    setClave(c);
+    if (c) verProgramados(c);
     try {
       const saved = JSON.parse(localStorage.getItem('tn_aliases') || '{}');
       if (Object.keys(saved).length) setAliases(saved);
     } catch {}
   }, []);
+
+  // Estado de las entregas programadas, antes de subir ningún PDF
+  const verProgramados = async (c) => {
+    setProgError('');
+    try {
+      const r = await api('cruzar', c, { ordenes: [] });
+      setClaveOk(true);
+      setProg({ pospuestos: [], fallaron: [], sumados: [], ids: [], otros: r.otros, pendientesHoy: r.para_hoy });
+    } catch (e) {
+      setClaveOk(false);
+      setProg(null);
+      setProgError(e.message);
+    }
+  };
+
+  const guardarClave = () => {
+    localStorage.setItem('gelica_clave_equipo', clave.trim());
+    verProgramados(clave.trim());
+  };
 
   const saveCredentials = () => {
     localStorage.setItem('tn_store_id',  storeId.trim());
@@ -67,14 +96,29 @@ export default function Home() {
   }, []);
 
   // Fase 1: Analizar PDF
-  const analizar = async () => {
-    if (!file) return;
+  const analizar = async (soloGuardados = false) => {
+    if (!file && !soloGuardados) return;
     setLoading(true);
     setResultado(null);
     setLabels(null);
     setPdfBlob(null);
     try {
-      const buf = await file.arrayBuffer();
+      let buf = soloGuardados ? null : await file.arrayBuffer();
+      if (clave) {
+        try {
+          const r = await aplicarProgramados(buf, clave.trim());
+          setProg(r);
+          setProgError('');
+          if (!r.buffer) { setArrayBuffer(null); return; } // no queda ningún rótulo para hoy
+          buf = r.buffer;
+        } catch (e) {
+          // Sin respuesta no se pospone nada: se sigue con el PDF completo y se avisa bien visible
+          console.error(e);
+          setProg(null);
+          setProgError(e.message);
+          if (!buf) return;
+        }
+      }
       setArrayBuffer(buf);
       const credentials = storeId && apiToken
         ? { storeId: storeId.trim(), token: apiToken.trim() }
@@ -101,6 +145,7 @@ export default function Home() {
       const pdfBytes = await generatePDF(arrayBuffer, labels, comboOrder, aliases, stripSize, stripMode === 'pie' ? null : stripPct);
       const blob = new Blob([pdfBytes], { type: 'application/pdf' });
       setPdfBlob(blob);
+      if (prog?.ids?.length) await api('listo', clave.trim(), { ids: prog.ids }).catch(e => setProgError('no pude marcar como impresos los de hoy: ' + e.message));
     } catch (e) {
       alert('Error generando el PDF: ' + e.message);
       console.error(e);
@@ -220,6 +265,59 @@ export default function Home() {
             </div>
           </div>
 
+          {/* Entregas programadas */}
+          <div style={styles.card}>
+            <h2 style={styles.cardTitle}>Etiquetas para otros días{prog ? `: ${prog.otros.length}` : ''}</h2>
+            {!claveOk && (
+              <>
+                <p style={styles.helpText}>Poné la clave del equipo (la de la app Llegadas) para posponer los rótulos de las entregas programadas.</p>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input style={styles.input} type="password" placeholder="Clave del equipo" aria-label="Clave del equipo" value={clave} onChange={e => setClave(e.target.value)} />
+                  <button style={styles.btnSave} onClick={guardarClave} disabled={!clave.trim()}>Guardar</button>
+                </div>
+              </>
+            )}
+            {progError && (
+              <div style={{ ...styles.warn, marginTop: 12, marginBottom: 0 }} role="alert">
+                No pude consultar las entregas programadas ({progError}). <b>No se pospuso ningún rótulo:</b> revisá los programados antes de imprimir.
+              </div>
+            )}
+            {prog && (
+              <>
+                {[
+                  ['Pospuestos recién, no salen en este PDF', prog.pospuestos, p => dia(p.fecha)],
+                  ['Guardados que salen hoy en este PDF', prog.sumados, () => 'es para hoy'],
+                  ['Guardados para hoy', prog.pendientesHoy?.filter(p => p.guardada), () => 'se suma al generar'],
+                ].map(([titulo, lista, detalle]) => lista?.length > 0 && (
+                  <div key={titulo} style={{ marginBottom: 12 }}>
+                    <p style={styles.sectionTitle}>{titulo} ({lista.length})</p>
+                    {lista.map(p => <div key={p.id} style={styles.listItem}><span><b>#{p.order_number}</b> {p.cliente_nombre}</span><span>{detalle(p)}</span></div>)}
+                  </div>
+                ))}
+                {[...(prog.sinRotulo || []), ...(prog.pendientesHoy?.filter(p => !p.guardada) || [])].map(p => (
+                  <div key={p.id} style={styles.warn}>El <b>#{p.order_number}</b> ({p.cliente_nombre}) estaba programado para el {dia(p.fecha)} y su rótulo no está guardado. Descargalo de Cabify y subilo.</div>
+                ))}
+                {prog.fallaron.map(p => (
+                  <div key={p.id} style={styles.warn}>No pude guardar el rótulo del <b>#{p.order_number}</b>, así que quedó en este PDF. Es para el {dia(p.fecha)}: apartalo a mano.</div>
+                ))}
+                {prog.otros.length > 0 ? (
+                  <details>
+                    <summary style={{ cursor: 'pointer', fontSize: 13 }}>Ver las de otros días</summary>
+                    {prog.otros.map(p => (
+                      <div key={p.id} style={styles.listItem}>
+                        <span><b>#{p.order_number}</b> {p.cliente_nombre}{p.nota ? ` (${p.nota})` : ''}</span>
+                        <span>{dia(p.fecha)}{p.guardada ? '' : ', rótulo sin guardar'}</span>
+                      </div>
+                    ))}
+                  </details>
+                ) : <p style={{ ...styles.helpText, marginBottom: 0 }}>No hay entregas programadas para otros días.</p>}
+                {!file && !resultado && prog.pendientesHoy?.some(p => p.guardada) && (
+                  <button style={{ ...styles.btnPrimary, marginTop: 14 }} onClick={() => analizar(true)} disabled={loading}>Usar solo los guardados para hoy</button>
+                )}
+              </>
+            )}
+          </div>
+
           {/* Paso 1: Subir PDF */}
           <div style={styles.card}>
             <h2 style={styles.cardTitle}>1. Subí el PDF de etiquetas</h2>
@@ -248,7 +346,7 @@ export default function Home() {
             {file && !resultado && (
               <button
                 style={{ ...styles.btnPrimary, marginTop: 16, ...(!file || loading ? styles.btnDisabled : {}) }}
-                onClick={analizar}
+                onClick={() => analizar()}
                 disabled={!file || loading}
               >
                 {loading ? 'Analizando...' : 'Analizar PDF'}
