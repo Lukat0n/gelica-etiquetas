@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { nombreCorto } from '../lib/pdfProcessor';
-import { leerSuelta } from '../lib/sueltas';
+import { leerSuelta, nombreSuelta } from '../lib/sueltas';
 
 const OTRO = '__otro__';
 const FILA = { nombre: '', otro: '', cantidad: 1 };
@@ -17,7 +17,7 @@ export default function Sueltas({ sueltas, productos, codigo, guardar, cambiar, 
   const [aviso, setAviso] = useState('');
   const [ocupado, setOcupado] = useState(false);
   const inputRef = useRef();
-  const faltan = sueltas.filter(s => !s.impresa_en), salieron = sueltas.filter(s => s.impresa_en);
+  const faltan = sueltas.filter(s => !s.impresa_en), salieron = sueltas.filter(s => s.impresa_en && Date.now() - new Date(s.impresa_en) < 3 * 864e5);
 
   const elegir = async (file) => {
     if (!file) return;
@@ -27,6 +27,7 @@ export default function Sueltas({ sueltas, productos, codigo, guardar, cambiar, 
       const r = await leerSuelta(file);
       setRotulo({ ...r, nombre: file.name });
       setReferencia(r.orden ? `Pedido #${r.orden}` : '');
+      if (!r.claves.flat().length) setAviso('Esta etiqueta es una imagen y no pude leerle ningún código. Si también viene en el PDF del día no la voy a reconocer: fijate que no salga dos veces.');
     } catch (e) {
       console.error(e);
       setAviso('No pude leer ese archivo. Tiene que ser el PDF de la etiqueta.');
@@ -46,7 +47,7 @@ export default function Sueltas({ sueltas, productos, codigo, guardar, cambiar, 
     setOcupado(true);
     setAviso('');
     try {
-      await guardar({ pdf: rotulo.pdf, contenido, referencia, order_number: rotulo.orden, prioridad });
+      await guardar({ pdf: rotulo.pdf, contenido, referencia, order_number: rotulo.orden, prioridad, claves: rotulo.claves });
       setRotulo(null);
       setFilas([FILA]);
       setReferencia('');
@@ -63,7 +64,7 @@ export default function Sueltas({ sueltas, productos, codigo, guardar, cambiar, 
     <div key={s.id} style={{ ...styles.listItem, gap: 10 }}>
       <span>
         {s.prioridad && <span style={styles.prioridad}>PRIORIDAD</span>} <b>{textoContenido(s.contenido)}</b>
-        {s.referencia ? <span style={{ color: '#777' }}> · {s.referencia}</span> : null}
+        <span style={{ color: '#777' }}> · {nombreSuelta(s)}</span>
       </span>
       <span style={{ display: 'flex', gap: 4, flexShrink: 0 }}>{botones}</span>
     </div>
@@ -72,7 +73,7 @@ export default function Sueltas({ sueltas, productos, codigo, guardar, cambiar, 
   return (
     <div style={styles.card}>
       <h2 style={styles.cardTitle}>Etiquetas sueltas{faltan.length ? `: ${faltan.length}` : ''}</h2>
-      <p style={styles.helpText}>Subí una etiqueta y elegí qué producto lleva. Se suma al próximo PDF, con el código del producto.</p>
+      <p style={styles.helpText}>Subí una etiqueta y elegí qué producto lleva. Si ya viene en el PDF del día, queda en su lugar con ese producto; si no, se agrega.</p>
 
       <input ref={inputRef} type="file" accept=".pdf,application/pdf" aria-label="Etiqueta suelta" style={{ display: 'none' }}
         onChange={e => { elegir(e.target.files[0]); e.target.value = ''; }} />

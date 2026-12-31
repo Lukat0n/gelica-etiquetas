@@ -2,7 +2,7 @@ import { useState, useRef, useCallback, useEffect } from 'react';
 import Head from 'next/head';
 import { analyzePDF, codigoPorDefecto, comboKey, generatePDF, mapTiendaNubeName, nombreCorto, DEFAULT_PRODUCTS } from '../lib/pdfProcessor';
 import { aplicarProgramados } from '../lib/programados';
-import { sumarSueltas } from '../lib/sueltas';
+import { cruzarSueltas, nombreSuelta } from '../lib/sueltas';
 import { etik, programados } from '../lib/servidor';
 import Prioridad from '../components/Prioridad';
 import Sueltas, { textoContenido } from '../components/Sueltas';
@@ -31,6 +31,7 @@ export default function Home() {
   const [datos, setDatos] = useState(SIN_DATOS); // etiquetas sueltas y prioridades, compartidas con el equipo
   const [datosError, setDatosError] = useState('');
   const [productos, setProductos] = useState([]);
+  const [cruce, setCruce] = useState(null);      // qué pasó con cada etiqueta suelta al cruzarlas con el PDF
   const [comboOrder, setComboOrder] = useState([]);
   const [dragIdx, setDragIdx] = useState(null);
   const [dragOverIdx, setDragOverIdx] = useState(null);
@@ -78,7 +79,7 @@ export default function Home() {
   };
 
   // Cambió algo que va adentro del PDF: hay que volver a analizar
-  const descartarAnalisis = () => { setResultado(null); setLabels(null); setPdfBlob(null); };
+  const descartarAnalisis = () => { setResultado(null); setLabels(null); setPdfBlob(null); setCruce(null); };
 
   const marcar = async (numero, poner) => {
     const r = await etik('prioridad', clave.trim(), { numero, quitar: !poner });
@@ -141,6 +142,7 @@ export default function Home() {
       setPdfBlob(null);
       setComboOrder([]);
       setArrayBuffer(null);
+      setCruce(null);
     }
   };
 
@@ -152,12 +154,13 @@ export default function Home() {
   }, []);
 
   // Fase 1: Analizar PDF
-  const analizar = async (soloGuardados = false) => {
+  const analizar = async (soloGuardados = false, incluir = new Set()) => {
     if (!file && !soloGuardados) return;
     setLoading(true);
     setResultado(null);
     setLabels(null);
     setPdfBlob(null);
+    setCruce(null);
     try {
       let buf = soloGuardados ? null : await file.arrayBuffer(), fijas = {};
       if (clave) {
@@ -174,7 +177,9 @@ export default function Home() {
         }
         try {
           const { sueltas } = await traerDatos(clave.trim(), { con_pdf: true });
-          ({ buffer: buf, fijas } = await sumarSueltas(buf, sueltas));
+          const r = await cruzarSueltas(buf, sueltas, incluir);
+          ({ buffer: buf, fijas } = r);
+          setCruce({ ...r, buffer: null, incluir });
         } catch (e) {
           console.error(e); // queda avisado en pantalla (datosError)
           setDatosError(e.message);
@@ -207,8 +212,10 @@ export default function Home() {
       const blob = new Blob([pdfBytes], { type: 'application/pdf' });
       setPdfBlob(blob);
       if (prog?.ids?.length) await programados('listo', clave.trim(), { ids: prog.ids }).catch(e => setProgError('no pude marcar como impresos los de hoy: ' + e.message));
-      const listas = { sueltas: [...new Set(labels.filter(l => l.suelta).map(l => l.suelta))], ordenes: labels.map(l => Number(l.orden)).filter(n => conPrioridad.has(n)) };
-      if (listas.sueltas.length || listas.ordenes.length) {
+      const deSueltas = (enPdf) => [...new Set(labels.filter(l => l.suelta && l.enPdf === enPdf).map(l => l.suelta))];
+      const agregadas = deSueltas(false);
+      const listas = { sueltas: agregadas, en_pdf: deSueltas(true).filter(id => !agregadas.includes(id)), ordenes: labels.map(l => Number(l.orden)).filter(n => conPrioridad.has(n)) };
+      if (listas.sueltas.length || listas.en_pdf.length || listas.ordenes.length) {
         await etik('listo', clave.trim(), listas).then(() => traerDatos()).catch(e => setDatosError('no pude marcar como impresas: ' + e.message));
       }
     } catch (e) {
@@ -279,9 +286,9 @@ export default function Home() {
   const sueltasConPrioridad = new Set(datos.sueltas.filter(s => s.prioridad).map(s => s.id));
   const esPrioridad = (l) => sueltasConPrioridad.has(l.suelta) || (!!l.orden && conPrioridad.has(Number(l.orden)));
   const primeras = (labels || []).filter(esPrioridad);
-  const nombreLabel = (l) => (l.suelta ? (l.referencia || 'Etiqueta suelta') : l.orden ? `#${l.orden}` : 'Sin número');
-  // Una suelta de un pedido que además vino en el PDF: saldría dos veces
-  const repetidas = (labels || []).filter(l => l.suelta && l.orden && labels.some(o => !o.suelta && o.orden === l.orden));
+  const nombreLabel = (l) => (l.suelta ? (l.referencia || 'Etiqueta suelta') : l.orden ? `#${l.orden}` : nombreSuelta({ claves: [l.claves] }).replace('Etiqueta suelta', 'Sin número'));
+  // Una suelta agregada de un pedido que ya tiene otra etiqueta en el PDF, con otro código: son dos envíos
+  const repetidas = (labels || []).filter(l => l.suelta && !l.enPdf && l.orden && labels.some(o => !o.suelta && o.orden === l.orden));
 
   // Productos únicos encontrados en el análisis
   const productosEncontrados = resultado ? Object.keys(resultado.por_producto) : [];
@@ -454,6 +461,16 @@ export default function Home() {
             )}
           </div>
 
+          {cruce?.yaSalieron.map(x => (
+            <div key={x.id} style={{ ...styles.warn, display: 'flex', flexWrap: 'wrap', gap: 10, justifyContent: 'space-between', alignItems: 'center' }} role="alert">
+              <span style={{ flex: '1 1 240px' }}><b>{nombreSuelta(x)}</b> ({textoContenido(x.contenido)}) ya había salido en un PDF anterior. La saqué de este para que no vaya dos veces.</span>
+              <button style={styles.btnTexto} disabled={loading} onClick={() => analizar(!file, new Set([...cruce.incluir, x.id]))}>Incluirla igual</button>
+            </div>
+          ))}
+          {cruce?.faltan.map(x => (
+            <div key={x.id} style={styles.warn} role="alert"><b>{nombreSuelta(x)}</b> ({textoContenido(x.contenido)}): no encontré el PDF de esa etiqueta suelta. Borrala y volvé a cargarla.</div>
+          ))}
+
           {/* Paso 2: Resumen + Configuración */}
           {resultado && (
             <div style={styles.card}>
@@ -470,7 +487,17 @@ export default function Home() {
               )}
 
               {repetidas.map(l => (
-                <div key={l.page} style={styles.warn}>El <b>#{l.orden}</b> está en el PDF y también como etiqueta suelta: van a salir las dos. Si es el mismo paquete, borrá la suelta.</div>
+                <div key={l.page} style={styles.warn}>El <b>#{l.orden}</b> tiene dos etiquetas con códigos distintos: la del PDF y la que cargaste suelta. Van a salir las dos.</div>
+              ))}
+
+              {cruce && [
+                ['Ya estaban en el PDF: quedaron en su lugar, con su producto', cruce.enPdf],
+                ['No estaban en el PDF: las agregué', cruce.agregadas],
+              ].map(([titulo, lista]) => lista.length > 0 && (
+                <div key={titulo} style={{ marginBottom: 14 }}>
+                  <p style={styles.sectionTitle}>{titulo} ({lista.length})</p>
+                  {lista.map(x => <div key={x.id} style={styles.listItem}><b>{nombreSuelta(x)}</b><span>{textoContenido(x.contenido)}</span></div>)}
+                </div>
               ))}
 
               {claveOk && (
