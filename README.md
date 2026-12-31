@@ -2,15 +2,15 @@
 
 App web para procesar etiquetas de Cabify y E-Pick, agregar contenido del paquete y ordenar por producto.
 
-## Entregas programadas
+## Clave del equipo
 
-Con la clave del equipo (la de la app Llegadas), al analizar un PDF:
+Es la misma de la app Llegadas. Con la clave alcanza para usar ETIK en cualquier compu: el servidor busca los productos de cada pedido, así que no hace falta el token de la tienda. Sin clave sigue funcionando con el ID de tienda y el token guardados en el navegador, pero sin lo que sigue.
 
-- los rótulos de pedidos programados para otro día se sacan y se guardan
-- los guardados para hoy se suman al PDF, con su contenido
-- arriba se ve "Etiquetas para otros días: X"
+El servidor está en el repo G-lica-app-cupones (`supabase/functions/etik` y `programados`). Si no responde, el PDF sale completo y se avisa en pantalla.
 
-Si no se puede consultar, no se pospone nada y se avisa. El código está en `lib/programados.js`; el servidor, en el repo G-lica-app-cupones (`supabase/functions/programados`).
+- **Pedidos con PRIORIDAD**: se marcan por número o desde la lista de pedidos. Salen siempre primeros, con PRIORIDAD escrito en la tira.
+- **Etiquetas sueltas** (`lib/sueltas.js`): un rótulo cargado a mano con el producto elegido. Sale en el próximo PDF que genere cualquiera del equipo, una sola vez. Desde "Ya salieron" se puede volver a sacar durante 3 días.
+- **Etiquetas para otros días** (`lib/programados.js`): los rótulos programados en Llegadas para otro día se sacan del PDF y se guardan; el día que corresponde se suman solos, una sola vez.
 
 ## Setup local
 

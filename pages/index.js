@@ -1,8 +1,13 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import Head from 'next/head';
-import { analyzePDF, generatePDF, DEFAULT_PRODUCTS } from '../lib/pdfProcessor';
-import { api, aplicarProgramados } from '../lib/programados';
+import { analyzePDF, comboKey, generatePDF, mapTiendaNubeName, DEFAULT_PRODUCTS } from '../lib/pdfProcessor';
+import { aplicarProgramados } from '../lib/programados';
+import { sumarSueltas } from '../lib/sueltas';
+import { etik, programados } from '../lib/servidor';
+import Prioridad from '../components/Prioridad';
+import Sueltas, { textoContenido } from '../components/Sueltas';
 
+const SIN_DATOS = { prioridades: [], sueltas: [] };
 const dia = (iso) => new Date(iso + 'T12:00:00').toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' });
 
 export default function Home() {
@@ -22,6 +27,9 @@ export default function Home() {
   const [claveOk, setClaveOk] = useState(false);
   const [prog, setProg] = useState(null);       // resultado de cruzar los rótulos con las entregas programadas
   const [progError, setProgError] = useState('');
+  const [datos, setDatos] = useState(SIN_DATOS); // etiquetas sueltas y prioridades, compartidas con el equipo
+  const [datosError, setDatosError] = useState('');
+  const [productos, setProductos] = useState([]);
   const [comboOrder, setComboOrder] = useState([]);
   const [dragIdx, setDragIdx] = useState(null);
   const [dragOverIdx, setDragOverIdx] = useState(null);
@@ -39,30 +47,72 @@ export default function Home() {
     if (id && token) setCredsSaved(true);
     const c = localStorage.getItem('gelica_clave_equipo') || '';
     setClave(c);
-    if (c) verProgramados(c);
+    if (c) entrar(c);
     try {
       const saved = JSON.parse(localStorage.getItem('tn_aliases') || '{}');
       if (Object.keys(saved).length) setAliases(saved);
     } catch {}
   }, []);
 
+  const entrar = async (c) => {
+    if (!(await verProgramados(c))) return;
+    traerDatos(c).catch(() => {});
+    etik('productos', c)
+      .then(r => setProductos([...new Set(r.productos.map(p => mapTiendaNubeName(p.nombre, p.valores)))].sort((a, b) => a.localeCompare(b, 'es'))))
+      .catch(e => console.error(e));
+  };
+
+  const traerDatos = async (c = clave.trim(), opciones) => {
+    try {
+      const r = await etik('datos', c, opciones);
+      setDatos(r);
+      setDatosError('');
+      return r;
+    } catch (e) {
+      setDatosError(e.message);
+      throw e;
+    }
+  };
+
+  // Cambió algo que va adentro del PDF: hay que volver a analizar
+  const descartarAnalisis = () => { setResultado(null); setLabels(null); setPdfBlob(null); };
+
+  const marcar = async (numero, poner) => {
+    const r = await etik('prioridad', clave.trim(), { numero, quitar: !poner });
+    setPdfBlob(null);
+    await traerDatos().catch(() => {});
+    return r;
+  };
+  const guardarSuelta = async (s) => { await etik('suelta', clave.trim(), s); descartarAnalisis(); await traerDatos().catch(() => {}); };
+  const quitarSuelta = async (id) => { await etik('suelta-quitar', clave.trim(), { id }); descartarAnalisis(); await traerDatos().catch(() => {}); };
+  const cambiarSuelta = async (id, cambio) => {
+    await etik('suelta-cambiar', clave.trim(), { id, ...cambio });
+    if (cambio.reponer) descartarAnalisis(); else setPdfBlob(null);
+    await traerDatos().catch(() => {});
+  };
+  const volverASacar = async (id) => {
+    await programados('reponer', clave.trim(), { id }).then(() => { descartarAnalisis(); return verProgramados(clave.trim()); }).catch(e => setProgError(e.message));
+  };
+
   // Estado de las entregas programadas, antes de subir ningún PDF
   const verProgramados = async (c) => {
     setProgError('');
     try {
-      const r = await api('cruzar', c, { ordenes: [] });
+      const r = await programados('cruzar', c, { ordenes: [] });
       setClaveOk(true);
-      setProg({ pospuestos: [], fallaron: [], sumados: [], ids: [], otros: r.otros, pendientesHoy: r.para_hoy });
+      setProg({ pospuestos: [], fallaron: [], sumados: [], ids: [], otros: r.otros, pendientesHoy: r.para_hoy, yaSalieron: r.ya_salieron });
+      return true;
     } catch (e) {
       setClaveOk(false);
       setProg(null);
       setProgError(e.message);
+      return false;
     }
   };
 
   const guardarClave = () => {
     localStorage.setItem('gelica_clave_equipo', clave.trim());
-    verProgramados(clave.trim());
+    entrar(clave.trim());
   };
 
   const saveCredentials = () => {
@@ -103,27 +153,32 @@ export default function Home() {
     setLabels(null);
     setPdfBlob(null);
     try {
-      let buf = soloGuardados ? null : await file.arrayBuffer();
+      let buf = soloGuardados ? null : await file.arrayBuffer(), fijas = {};
       if (clave) {
         try {
           const r = await aplicarProgramados(buf, clave.trim());
           setProg(r);
           setProgError('');
-          if (!r.buffer) { setArrayBuffer(null); return; } // no queda ningún rótulo para hoy
-          buf = r.buffer;
+          buf = r.buffer; // null si no queda ningún rótulo para hoy
         } catch (e) {
           // Sin respuesta no se pospone nada: se sigue con el PDF completo y se avisa bien visible
           console.error(e);
           setProg(null);
           setProgError(e.message);
-          if (!buf) return;
+        }
+        try {
+          const { sueltas } = await traerDatos(clave.trim(), { con_pdf: true });
+          ({ buffer: buf, fijas } = await sumarSueltas(buf, sueltas));
+        } catch (e) {
+          console.error(e); // queda avisado en pantalla (datosError)
+          setDatosError(e.message);
         }
       }
       setArrayBuffer(buf);
-      const credentials = storeId && apiToken
-        ? { storeId: storeId.trim(), token: apiToken.trim() }
-        : null;
-      const { labels: parsedLabels, resumen } = await analyzePDF(buf, DEFAULT_PRODUCTS, credentials);
+      if (!buf) return;
+      // Con la clave del equipo, los productos los busca el servidor. Si no, con las credenciales de este navegador.
+      const credentials = { clave: claveOk ? clave.trim() : '', storeId: storeId.trim(), token: apiToken.trim() };
+      const { labels: parsedLabels, resumen } = await analyzePDF(buf, DEFAULT_PRODUCTS, credentials, fijas);
       setLabels(parsedLabels);
       setResultado(resumen);
       // Inicializar orden de combos con el orden por defecto (por cantidad desc)
@@ -142,10 +197,14 @@ export default function Home() {
     setGenerating(true);
     setPdfBlob(null);
     try {
-      const pdfBytes = await generatePDF(arrayBuffer, labels, comboOrder, aliases, stripSize, stripMode === 'pie' ? null : stripPct);
+      const pdfBytes = await generatePDF(arrayBuffer, labels.map(l => ({ ...l, prioridad: esPrioridad(l) })), comboOrder, aliases, stripSize, stripMode === 'pie' ? null : stripPct);
       const blob = new Blob([pdfBytes], { type: 'application/pdf' });
       setPdfBlob(blob);
-      if (prog?.ids?.length) await api('listo', clave.trim(), { ids: prog.ids }).catch(e => setProgError('no pude marcar como impresos los de hoy: ' + e.message));
+      if (prog?.ids?.length) await programados('listo', clave.trim(), { ids: prog.ids }).catch(e => setProgError('no pude marcar como impresos los de hoy: ' + e.message));
+      const listas = { sueltas: [...new Set(labels.filter(l => l.suelta).map(l => l.suelta))], ordenes: labels.map(l => Number(l.orden)).filter(n => conPrioridad.has(n)) };
+      if (listas.sueltas.length || listas.ordenes.length) {
+        await etik('listo', clave.trim(), listas).then(() => traerDatos()).catch(e => setDatosError('no pude marcar como impresas: ' + e.message));
+      }
     } catch (e) {
       alert('Error generando el PDF: ' + e.message);
       console.error(e);
@@ -210,6 +269,15 @@ export default function Home() {
     });
   };
 
+  const conPrioridad = new Set(datos.prioridades.map(p => Number(p.order_number)));
+  const sueltasConPrioridad = new Set(datos.sueltas.filter(s => s.prioridad).map(s => s.id));
+  const esPrioridad = (l) => sueltasConPrioridad.has(l.suelta) || (!!l.orden && conPrioridad.has(Number(l.orden)));
+  const primeras = (labels || []).filter(esPrioridad);
+  const nombreLabel = (l) => (l.suelta ? (l.referencia || 'Etiqueta suelta') : l.orden ? `#${l.orden}` : 'Sin número');
+  const mostrar = (p) => aliases[p] || p.split('|')[0].trim();
+  // Una suelta de un pedido que además vino en el PDF: saldría dos veces
+  const repetidas = (labels || []).filter(l => l.suelta && l.orden && labels.some(o => !o.suelta && o.orden === l.orden));
+
   // Productos únicos encontrados en el análisis
   const productosEncontrados = resultado ? Object.keys(resultado.por_producto) : [];
 
@@ -227,10 +295,22 @@ export default function Home() {
         </div>
 
         <div style={styles.container}>
-          {/* Credenciales TiendaNube */}
-          <div style={styles.card}>
+          {/* Clave del equipo */}
+          {!claveOk && (
+            <div style={styles.card}>
+              <h2 style={styles.cardTitle}>Clave del equipo</h2>
+              <p style={styles.helpText}>La misma de la app Llegadas. Con la clave alcanza para usar ETIK en cualquier compu: busca los productos y trae las etiquetas sueltas, las prioridades y las de otros días.</p>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input style={styles.input} type="password" placeholder="Clave del equipo" aria-label="Clave del equipo" value={clave} onChange={e => setClave(e.target.value)} />
+                <button style={styles.btnSave} onClick={guardarClave} disabled={!clave.trim()}>Entrar</button>
+              </div>
+            </div>
+          )}
+
+          {/* Credenciales TiendaNube: solo si no hay clave del equipo */}
+          {!claveOk && <div style={styles.card}>
             <h2 style={styles.cardTitle}>Credenciales TiendaNube</h2>
-            <p style={styles.helpText}>Necesario para buscar los productos de cada orden. Se guardan en tu navegador.</p>
+            <p style={styles.helpText}>Solo si no usás la clave del equipo: sirven para buscar los productos de cada orden. Se guardan en tu navegador.</p>
             <div style={styles.credsGrid}>
               <div>
                 <p style={styles.optLabel}>ID de Tienda</p>
@@ -263,20 +343,20 @@ export default function Home() {
               </button>
               {credsSaved && <span style={styles.credsBadge}>Conectado a tienda #{storeId}</span>}
             </div>
-          </div>
+          </div>}
+
+          {datosError && (
+            <div style={styles.warn} role="alert">
+              No pude consultar las etiquetas sueltas y las prioridades ({datosError}). <b>Revisalas antes de imprimir:</b> puede faltar alguna en el PDF.
+            </div>
+          )}
+
+          {claveOk && <Prioridad prioridades={datos.prioridades} marcar={marcar} styles={styles} />}
+          {claveOk && <Sueltas sueltas={datos.sueltas} productos={productos} mostrar={mostrar} guardar={guardarSuelta} cambiar={cambiarSuelta} quitar={quitarSuelta} styles={styles} />}
 
           {/* Entregas programadas */}
-          <div style={styles.card}>
+          {(claveOk || progError) && <div style={styles.card}>
             <h2 style={styles.cardTitle}>Etiquetas para otros días{prog ? `: ${prog.otros.length}` : ''}</h2>
-            {!claveOk && (
-              <>
-                <p style={styles.helpText}>Poné la clave del equipo (la de la app Llegadas) para posponer los rótulos de las entregas programadas.</p>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <input style={styles.input} type="password" placeholder="Clave del equipo" aria-label="Clave del equipo" value={clave} onChange={e => setClave(e.target.value)} />
-                  <button style={styles.btnSave} onClick={guardarClave} disabled={!clave.trim()}>Guardar</button>
-                </div>
-              </>
-            )}
             {progError && (
               <div style={{ ...styles.warn, marginTop: 12, marginBottom: 0 }} role="alert">
                 No pude consultar las entregas programadas ({progError}). <b>No se pospuso ningún rótulo:</b> revisá los programados antes de imprimir.
@@ -294,6 +374,12 @@ export default function Home() {
                     {lista.map(p => <div key={p.id} style={styles.listItem}><span><b>#{p.order_number}</b> {p.cliente_nombre}</span><span>{detalle(p)}</span></div>)}
                   </div>
                 ))}
+                {prog.yaSalieron?.length > 0 && (
+                  <div style={{ marginBottom: 12 }}>
+                    <p style={styles.sectionTitle}>Ya salieron hoy ({prog.yaSalieron.length})</p>
+                    {prog.yaSalieron.map(p => <div key={p.id} style={styles.listItem}><span><b>#{p.order_number}</b> {p.cliente_nombre}</span><button style={styles.btnTexto} onClick={() => volverASacar(p.id)}>Volver a sacar</button></div>)}
+                  </div>
+                )}
                 {[...(prog.sinRotulo || []), ...(prog.pendientesHoy?.filter(p => !p.guardada) || [])].map(p => (
                   <div key={p.id} style={styles.warn}>El <b>#{p.order_number}</b> ({p.cliente_nombre}) estaba programado para el {dia(p.fecha)} y su rótulo no está guardado. Descargalo de Cabify y subilo.</div>
                 ))}
@@ -311,12 +397,9 @@ export default function Home() {
                     ))}
                   </details>
                 ) : <p style={{ ...styles.helpText, marginBottom: 0 }}>No hay entregas programadas para otros días.</p>}
-                {!file && !resultado && prog.pendientesHoy?.some(p => p.guardada) && (
-                  <button style={{ ...styles.btnPrimary, marginTop: 14 }} onClick={() => analizar(true)} disabled={loading}>Usar solo los guardados para hoy</button>
-                )}
               </>
             )}
-          </div>
+          </div>}
 
           {/* Paso 1: Subir PDF */}
           <div style={styles.card}>
@@ -342,6 +425,12 @@ export default function Home() {
                 </>
               )}
             </div>
+
+            {!file && !resultado && claveOk && (datos.sueltas.some(s => !s.impresa_en) || prog?.pendientesHoy?.some(p => p.guardada)) && (
+              <button style={{ ...styles.btnTexto, marginTop: 14 }} onClick={() => analizar(true)} disabled={loading}>
+                {loading ? 'Preparando...' : 'Seguir sin PDF, solo con las etiquetas ya cargadas'}
+              </button>
+            )}
 
             {file && !resultado && (
               <button
@@ -373,6 +462,30 @@ export default function Home() {
                 <div style={styles.warn}>
                   {resultado.no_resueltos} etiqueta(s) no se pudieron identificar (orden no encontrada o credenciales no configuradas).
                 </div>
+              )}
+
+              {repetidas.map(l => (
+                <div key={l.page} style={styles.warn}>El <b>#{l.orden}</b> está en el PDF y también como etiqueta suelta: van a salir las dos. Si es el mismo paquete, borrá la suelta.</div>
+              ))}
+
+              {claveOk && (
+                <details style={{ marginBottom: 20 }}>
+                  <summary style={{ cursor: 'pointer', fontSize: 13 }}>Ver los pedidos y marcar PRIORIDAD</summary>
+                  {[...labels].sort((a, b) => esPrioridad(b) - esPrioridad(a)).map(l => {
+                    const si = esPrioridad(l);
+                    return (
+                      <div key={l.page} style={{ ...styles.listItem, gap: 10 }}>
+                        <span>{si && <span style={styles.prioridad}>PRIORIDAD</span>} <b>{nombreLabel(l)}</b> <span style={{ color: '#777' }}>{l.combo ? textoContenido(l.combo, mostrar) : 'no identificado'}</span></span>
+                        {(l.orden || l.suelta) && (
+                          <button style={{ ...styles.btnTexto, flexShrink: 0 }} aria-label={`${si ? 'Sacar' : 'Dar'} prioridad: ${nombreLabel(l)}`}
+                            onClick={() => (l.suelta && (!l.orden || !conPrioridad.has(Number(l.orden))) ? cambiarSuelta(l.suelta, { prioridad: !si }) : marcar(l.orden, !si)).catch(e => alert(e.message))}>
+                            {si ? 'Sacar prioridad' : 'Dar prioridad'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </details>
               )}
 
               <div style={styles.twoCol}>
@@ -407,14 +520,21 @@ export default function Home() {
           )}
 
           {/* Paso 3: Ordenar combinaciones */}
-          {resultado && comboOrder.length > 0 && (
+          {resultado && (comboOrder.length > 0 || primeras.length > 0) && (
             <div style={styles.card}>
               <h2 style={styles.cardTitle}>3. Ordená las agrupaciones</h2>
               <p style={styles.helpText}>Arrastrá las filas o usá las flechas para reordenar. Así se agrupan en el PDF final.</p>
 
               <div style={styles.sortList}>
+                {primeras.length > 0 && (
+                  <div style={{ ...styles.sortRow, cursor: 'default', background: '#fdf0f0' }}>
+                    <span style={styles.prioridad}>PRIORIDAD</span>
+                    <span style={{ flex: 1, fontSize: 13 }}>{primeras.map(nombreLabel).join(', ')}</span>
+                    <span style={styles.badge}>x{primeras.length} primero</span>
+                  </div>
+                )}
                 {comboOrder.map((desc, i) => {
-                  const count = resultado.combinaciones.find(c => c.desc === desc)?.count || 0;
+                  const count = labels.filter(l => !esPrioridad(l) && comboKey(l.combo) === desc).length;
                   const parts = parseComboDesc(desc);
                   const isDragging = dragIdx === i;
                   const isOver = dragOverIdx === i && dragIdx !== i;
@@ -451,7 +571,7 @@ export default function Home() {
                     <div style={{ ...styles.comboTags, flex: 1 }}>
                       <span style={{ fontSize: 13, color: '#999', fontStyle: 'italic' }}>No identificados</span>
                     </div>
-                    <span style={styles.badge}>x{resultado.no_resueltos}</span>
+                    <span style={styles.badge}>x{labels.filter(l => !esPrioridad(l) && !l.combo).length}</span>
                   </div>
                 )}
               </div>
@@ -632,12 +752,14 @@ const styles = {
   optLabel: { fontSize: 12, color: '#888', marginBottom: 6 },
   btnPrimary: { background: '#1a1a1a', color: '#fff', border: 'none', padding: '11px 28px', borderRadius: 8, fontSize: 14, fontWeight: 500, cursor: 'pointer' },
   btnDisabled: { opacity: 0.4, cursor: 'not-allowed' },
+  btnTexto: { background: '#f5f5f5', color: '#333', border: '1px solid #e0e0e0', padding: '6px 12px', borderRadius: 6, fontSize: 12, cursor: 'pointer', fontFamily: 'inherit' },
+  prioridad: { display: 'inline-block', background: '#b30d0d', color: '#fff', borderRadius: 4, padding: '2px 7px', fontSize: 10, fontWeight: 700, letterSpacing: '0.04em' },
   loadingBar: { height: 3, background: '#f0f0f0', borderRadius: 2, marginTop: 16, overflow: 'hidden' },
   loadingInner: { height: '100%', background: '#1a1a1a', borderRadius: 2, animation: 'loading 1.5s ease-in-out infinite', width: '40%' },
   formatBadge: { background: '#f5f5f5', borderRadius: 8, padding: '8px 14px', fontSize: 13, color: '#555', marginBottom: 20, display: 'inline-block' },
   twoCol: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24 },
   sectionTitle: { fontSize: 11, fontWeight: 600, color: '#999', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 10 },
-  listItem: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 0', borderBottom: '1px solid #f5f5f5' },
+  listItem: { fontSize: 13, display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 0', borderBottom: '1px solid #f5f5f5' },
   badge: { background: '#f0f0f0', borderRadius: 20, padding: '2px 10px', fontSize: 12, fontWeight: 500, color: '#555', whiteSpace: 'nowrap' },
   comboDesc: { fontSize: 13, color: '#333' },
   comboDesc2: { fontSize: 13, color: '#333', flex: 1 },
