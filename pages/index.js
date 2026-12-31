@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import Head from 'next/head';
-import { analyzePDF, comboKey, generatePDF, mapTiendaNubeName, DEFAULT_PRODUCTS } from '../lib/pdfProcessor';
+import { analyzePDF, codigoPorDefecto, comboKey, generatePDF, mapTiendaNubeName, nombreCorto, DEFAULT_PRODUCTS } from '../lib/pdfProcessor';
 import { aplicarProgramados } from '../lib/programados';
 import { sumarSueltas } from '../lib/sueltas';
 import { etik, programados } from '../lib/servidor';
@@ -8,6 +8,7 @@ import Prioridad from '../components/Prioridad';
 import Sueltas, { textoContenido } from '../components/Sueltas';
 
 const SIN_DATOS = { prioridades: [], sueltas: [] };
+const leerCodigos = () => { try { return JSON.parse(localStorage.getItem('tn_aliases')) || {}; } catch { return {}; } };
 const dia = (iso) => new Date(iso + 'T12:00:00').toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' });
 
 export default function Home() {
@@ -48,15 +49,17 @@ export default function Home() {
     const c = localStorage.getItem('gelica_clave_equipo') || '';
     setClave(c);
     if (c) entrar(c);
-    try {
-      const saved = JSON.parse(localStorage.getItem('tn_aliases') || '{}');
-      if (Object.keys(saved).length) setAliases(saved);
-    } catch {}
+    setAliases(leerCodigos());
   }, []);
 
   const entrar = async (c) => {
     if (!(await verProgramados(c))) return;
-    traerDatos(c).catch(() => {});
+    traerDatos(c).then(r => {
+      // Los códigos son del equipo. Los que esta compu ya tenía y el equipo no, se comparten.
+      const locales = leerCodigos(), nuevos = Object.fromEntries(Object.entries(locales).filter(([p]) => !(p in r.codigos)));
+      guardarCodigos({ ...locales, ...r.codigos });
+      if (Object.keys(nuevos).length) return etik('codigos', c, { codigos: nuevos, solo_nuevos: true });
+    }).catch(e => console.error(e));
     etik('productos', c)
       .then(r => setProductos([...new Set(r.productos.map(p => mapTiendaNubeName(p.nombre, p.valores)))].sort((a, b) => a.localeCompare(b, 'es'))))
       .catch(e => console.error(e));
@@ -121,10 +124,13 @@ export default function Home() {
     setCredsSaved(true);
   };
 
-  const updateAlias = (product, value) => {
-    const next = { ...aliases, [product]: value };
-    setAliases(next);
-    localStorage.setItem('tn_aliases', JSON.stringify(next));
+  const guardarCodigos = (codigos) => {
+    setAliases(codigos);
+    localStorage.setItem('tn_aliases', JSON.stringify(codigos));
+  };
+  const codigo = (prod) => aliases[prod] ?? codigoPorDefecto(prod);
+  const compartirCodigo = (prod) => {
+    if (claveOk && aliases[prod] !== undefined) etik('codigos', clave.trim(), { codigos: { [prod]: aliases[prod] } }).catch(e => setDatosError('no pude guardar el código: ' + e.message));
   };
 
   const handleFile = (f) => {
@@ -274,7 +280,6 @@ export default function Home() {
   const esPrioridad = (l) => sueltasConPrioridad.has(l.suelta) || (!!l.orden && conPrioridad.has(Number(l.orden)));
   const primeras = (labels || []).filter(esPrioridad);
   const nombreLabel = (l) => (l.suelta ? (l.referencia || 'Etiqueta suelta') : l.orden ? `#${l.orden}` : 'Sin número');
-  const mostrar = (p) => aliases[p] || p.split('|')[0].trim();
   // Una suelta de un pedido que además vino en el PDF: saldría dos veces
   const repetidas = (labels || []).filter(l => l.suelta && l.orden && labels.some(o => !o.suelta && o.orden === l.orden));
 
@@ -352,7 +357,7 @@ export default function Home() {
           )}
 
           {claveOk && <Prioridad prioridades={datos.prioridades} marcar={marcar} styles={styles} />}
-          {claveOk && <Sueltas sueltas={datos.sueltas} productos={productos} mostrar={mostrar} guardar={guardarSuelta} cambiar={cambiarSuelta} quitar={quitarSuelta} styles={styles} />}
+          {claveOk && <Sueltas sueltas={datos.sueltas} productos={productos} codigo={codigo} guardar={guardarSuelta} cambiar={cambiarSuelta} quitar={quitarSuelta} styles={styles} />}
 
           {/* Entregas programadas */}
           {(claveOk || progError) && <div style={styles.card}>
@@ -475,7 +480,7 @@ export default function Home() {
                     const si = esPrioridad(l);
                     return (
                       <div key={l.page} style={{ ...styles.listItem, gap: 10 }}>
-                        <span>{si && <span style={styles.prioridad}>PRIORIDAD</span>} <b>{nombreLabel(l)}</b> <span style={{ color: '#777' }}>{l.combo ? textoContenido(l.combo, mostrar) : 'no identificado'}</span></span>
+                        <span>{si && <span style={styles.prioridad}>PRIORIDAD</span>} <b>{nombreLabel(l)}</b> <span style={{ color: '#777' }}>{l.combo ? textoContenido(l.combo) : 'no identificado'}</span></span>
                         {(l.orden || l.suelta) && (
                           <button style={{ ...styles.btnTexto, flexShrink: 0 }} aria-label={`${si ? 'Sacar' : 'Dar'} prioridad: ${nombreLabel(l)}`}
                             onClick={() => (l.suelta && (!l.orden || !conPrioridad.has(Number(l.orden))) ? cambiarSuelta(l.suelta, { prioridad: !si }) : marcar(l.orden, !si)).catch(e => alert(e.message))}>
@@ -499,7 +504,7 @@ export default function Home() {
                   ))}
                 </div>
                 <div>
-                  <p style={styles.sectionTitle}>Nombres en etiqueta</p>
+                  <p style={styles.sectionTitle}>Código en la etiqueta</p>
                   <p style={{ fontSize: 11, color: '#999', marginBottom: 8 }}>Dejá vacío para ocultar</p>
                   {productosEncontrados.map(prod => (
                     <div key={prod} style={{ ...styles.listItem, gap: 8 }}>
@@ -507,9 +512,10 @@ export default function Home() {
                       <input
                         style={styles.aliasInput}
                         type="text"
-                        placeholder={prod}
-                        value={aliases[prod] !== undefined ? aliases[prod] : ''}
-                        onChange={e => updateAlias(prod, e.target.value)}
+                        aria-label={`Código de ${nombreCorto(prod)}`}
+                        value={codigo(prod)}
+                        onChange={e => { guardarCodigos({ ...aliases, [prod]: e.target.value }); setPdfBlob(null); }}
+                        onBlur={() => compartirCodigo(prod)}
                       />
                       {aliases[prod] === '' && <span style={styles.aliasHidden}>oculto</span>}
                     </div>
@@ -668,10 +674,9 @@ export default function Home() {
                     {stripMode === 'pie' && (
                       <div style={styles.previewFooter}>
                         <div style={styles.previewStripFooter}>
-                          <span style={styles.previewStripTitle}>CONTENIDO DEL PAQUETE</span>
                           <div style={styles.previewStripTags}>
                             {productosEncontrados.slice(0, 2).map(prod => {
-                              const display = aliases[prod] !== undefined ? aliases[prod] : prod;
+                              const display = codigo(prod);
                               if (!display) return null;
                               return <span key={prod} style={{ ...styles.previewTag, ...tagClass(prod) }}>{display}</span>;
                             })}
@@ -686,10 +691,9 @@ export default function Home() {
                           top: `calc(${stripPct * 100}% - ${stripPct * 32}px)`,
                         }}
                       >
-                        <span style={styles.previewStripTitle}>CONTENIDO DEL PAQUETE</span>
                         <div style={styles.previewStripTags}>
                           {productosEncontrados.slice(0, 2).map(prod => {
-                            const display = aliases[prod] !== undefined ? aliases[prod] : prod;
+                            const display = codigo(prod);
                             if (!display) return null;
                             return <span key={prod} style={{ ...styles.previewTag, ...tagClass(prod) }}>{display}</span>;
                           })}
@@ -798,7 +802,6 @@ const styles = {
   previewStrip: { position: 'absolute', left: 8, right: 8, height: 32, background: '#f5f5ff', border: '1px solid #c8c8e0', borderRadius: 5, display: 'flex', flexDirection: 'column', justifyContent: 'center', padding: '0 8px', pointerEvents: 'none', transition: 'top 0.05s ease-out' },
   previewFooter: { position: 'absolute', left: 0, right: 0, bottom: 0, background: '#f8f8fc', borderTop: '1px solid #e0e0e8', padding: 6, display: 'flex', justifyContent: 'center' },
   previewStripFooter: { width: '100%', height: 28, background: '#f5f5ff', border: '1px solid #c8c8e0', borderRadius: 5, display: 'flex', flexDirection: 'column', justifyContent: 'center', padding: '0 8px' },
-  previewStripTitle: { fontSize: 5, color: '#8888aa', marginBottom: 2 },
   previewStripTags: { display: 'flex', gap: 4 },
   previewTag: { fontSize: 8, fontWeight: 600, padding: '1px 6px', borderRadius: 3 },
   previewHint: { fontSize: 11, color: '#aaa', margin: 0 },

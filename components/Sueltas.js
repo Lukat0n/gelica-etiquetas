@@ -1,14 +1,15 @@
 import { useRef, useState } from 'react';
+import { nombreCorto } from '../lib/pdfProcessor';
 import { leerSuelta } from '../lib/sueltas';
 
 const OTRO = '__otro__';
 const FILA = { nombre: '', otro: '', cantidad: 1 };
 
-export const textoContenido = (contenido, mostrar) =>
-  Object.entries(contenido || {}).map(([n, q]) => (q > 1 ? `${q}x ` : '') + mostrar(n)).join(' + ');
+export const textoContenido = (contenido) =>
+  Object.entries(contenido || {}).map(([n, q]) => (q > 1 ? `${q}x ` : '') + nombreCorto(n)).join(' + ');
 
 // Etiqueta suelta: se sube el rótulo y se elige qué producto lleva. Sale en el próximo PDF que genere cualquiera del equipo.
-export default function Sueltas({ sueltas, productos, mostrar, guardar, cambiar, quitar, styles }) {
+export default function Sueltas({ sueltas, productos, codigo, guardar, cambiar, quitar, styles }) {
   const [rotulo, setRotulo] = useState(null); // { nombre, pdf, paginas, orden }
   const [filas, setFilas] = useState([FILA]);
   const [referencia, setReferencia] = useState('');
@@ -61,7 +62,7 @@ export default function Sueltas({ sueltas, productos, mostrar, guardar, cambiar,
   const fila = (s, botones) => (
     <div key={s.id} style={{ ...styles.listItem, gap: 10 }}>
       <span>
-        {s.prioridad && <span style={styles.prioridad}>PRIORIDAD</span>} <b>{textoContenido(s.contenido, mostrar)}</b>
+        {s.prioridad && <span style={styles.prioridad}>PRIORIDAD</span>} <b>{textoContenido(s.contenido)}</b>
         {s.referencia ? <span style={{ color: '#777' }}> · {s.referencia}</span> : null}
       </span>
       <span style={{ display: 'flex', gap: 4, flexShrink: 0 }}>{botones}</span>
@@ -71,7 +72,7 @@ export default function Sueltas({ sueltas, productos, mostrar, guardar, cambiar,
   return (
     <div style={styles.card}>
       <h2 style={styles.cardTitle}>Etiquetas sueltas{faltan.length ? `: ${faltan.length}` : ''}</h2>
-      <p style={styles.helpText}>Subí una etiqueta y elegí qué producto lleva. Se suma al próximo PDF, con su contenido escrito.</p>
+      <p style={styles.helpText}>Subí una etiqueta y elegí qué producto lleva. Se suma al próximo PDF, con el código del producto.</p>
 
       <input ref={inputRef} type="file" accept=".pdf,application/pdf" aria-label="Etiqueta suelta" style={{ display: 'none' }}
         onChange={e => { elegir(e.target.files[0]); e.target.value = ''; }} />
@@ -86,7 +87,7 @@ export default function Sueltas({ sueltas, productos, mostrar, guardar, cambiar,
             <div key={i} style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
               <select style={{ ...styles.input, flex: '1 1 180px', width: 'auto', minWidth: 0 }} aria-label={`Producto ${i + 1}`} value={f.nombre} onChange={e => setFila(i, { nombre: e.target.value })}>
                 <option value="">Elegí el producto</option>
-                {productos.map(p => <option key={p} value={p}>{mostrar(p)}</option>)}
+                {productos.map(p => <option key={p} value={p}>{nombreCorto(p)}{codigo(p) ? ` (${codigo(p)})` : ''}</option>)}
                 <option value={OTRO}>Otro, escribirlo</option>
               </select>
               {f.nombre === OTRO && <input style={{ ...styles.input, flex: '1 1 140px', width: 'auto', minWidth: 0 }} maxLength={60} placeholder="Qué lleva" aria-label={`Otro producto ${i + 1}`} value={f.otro} onChange={e => setFila(i, { otro: e.target.value })} />}

@@ -10,6 +10,7 @@ El servidor está en el repo G-lica-app-cupones (`supabase/functions/etik` y `pr
 
 - **Pedidos con PRIORIDAD**: se marcan por número o desde la lista de pedidos. Salen siempre primeros, con PRIORIDAD escrito en la tira.
 - **Etiquetas sueltas** (`lib/sueltas.js`): un rótulo cargado a mano con el producto elegido. Sale en el próximo PDF que genere cualquiera del equipo, una sola vez. Desde "Ya salieron" se puede volver a sacar durante 3 días.
+- **Códigos**: en la tira va el código de cada producto (RL, RM, G...). Los de fábrica están en `codigoPorDefecto` (`lib/pdfProcessor.js`); se cambian en "Código en la etiqueta" y quedan guardados para todo el equipo.
 - **Etiquetas para otros días** (`lib/programados.js`): los rótulos programados en Llegadas para otro día se sacan del PDF y se guardan; el día que corresponde se suman solos, una sola vez.
 
 ## Setup local
